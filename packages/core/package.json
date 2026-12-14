@@ -24,8 +24,8 @@
     "access": "public"
   },
   "dependencies": {
-    "@noble/ed25519": "^3.1.0",
-    "@noble/hashes": "^2.0.1"
+    "@noble/ed25519": "^3.3.0",
+    "@noble/hashes": "^2.5.0"
   },
   "engines": {
     "node": ">=22"
