@@ -25,11 +25,11 @@
     "test:e2e": "npm run build && tsx --test test/e2e/*.e2e.ts"
   },
   "devDependencies": {
-    "@types/node": "^24.7.0",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
-    "fake-indexeddb": "6.0.0",
-    "prettier": "^3.6.2",
-    "tsx": "^4.20.6",
-    "typescript": "^5.9.3"
+    "fake-indexeddb": "6.2.9",
+    "prettier": "^3.10.3",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
   }
 }
