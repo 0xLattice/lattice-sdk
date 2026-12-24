@@ -269,7 +269,8 @@ const holders = await chain.keep(root, { copies: 2 });
 
 - `put` tries the sponsors in order until `copies` of them store the file.
   Each is paid in work of its own, so two copies take twice the work.
-- `keep` asks every sponsor whether it stores the file. If fewer than
+- `keep` asks every sponsor whether it stores the file, waiting at most 5 s
+  for an answer. If fewer than
   `copies` do, it reads the file as `getFile` does, and stores
   it with others under the same root. If enough do, it costs nothing.
 - When fewer than `copies` can store it, both fail `sponsorUnavailable`, and
@@ -283,8 +284,13 @@ const holders = await chain.keep(root, { copies: 2 });
 needs one copy that a `node` or mirror can still serve. When every copy is gone, only
 someone who has the bytes can `put` them again.
 
-A sponsor that says it stores a file is taken at its word. To see that a file
+A sponsor that says it stores a file is taken at its word. Anyone may upload
+a file's root without the rest of it: `put` compares sizes and refuses such a
+copy, but `keep` cannot tell while it finds enough copies. To see that a file
 can be read, read it with `getFile`.
+
+A sponsor takes at most 64 MiB in one upload, encoded, which is a file of
+about 47 MiB. Split a larger one yourself.
 
 ### Upgrading from 0.2.0
 

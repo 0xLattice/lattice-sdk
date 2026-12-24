@@ -230,6 +230,8 @@ const CREDIT_RETRIES = 3;
 const PIN_POLLS = 60;
 const POLL_MILLISECONDS = 2_000;
 const LONGEST_WAIT = 30_000;
+/** How long a sponsor may take to say whether it stores a file. */
+const SURVEY_MILLISECONDS = 5_000;
 
 function storedKey(name: string): Uint8Array {
   try {
@@ -306,6 +308,21 @@ async function patiently<T>(request: () => Promise<T>, signal?: AbortSignal): Pr
   }
 }
 
+/** `patiently` for a request whose every failure is the sponsor's: an answer cut off or malformed too. */
+async function ask<T>(request: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  try {
+    return await patiently(request, signal);
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (error instanceof SponsorError) throw error;
+    throw new WriteError(
+      "sponsorUnavailable",
+      error instanceof Error ? error.message : undefined,
+      error,
+    );
+  }
+}
+
 const refusal = (error: unknown) => (error instanceof SponsorError ? error.refusal : undefined);
 /** The sponsor no longer knows the client token: it restarted, and its credit is gone. */
 const unknownClient = (error: unknown) => /unknown client token/.test(refusal(error) ?? "");
@@ -323,11 +340,26 @@ function fileVolumes(type: string, bytes: Uint8Array): StoreVolume[] {
   };
   const size = BigInt(bytes.length);
   if (bytes.length <= 1 << 20) return [volume({ bytes, size, type })];
-  const chunks: StoreVolume[] = [];
+  const chunks: string[] = [];
+  // Chunks alike are one Volume, stored and paid for once.
+  const volumes = new Map<string, StoreVolume>();
   for (let at = 0; at < bytes.length; at += 1 << 20) {
-    chunks.push(volume({ bytes: bytes.subarray(at, at + (1 << 20)) }));
+    const chunk = volume({ bytes: bytes.subarray(at, at + (1 << 20)) });
+    chunks.push(chunk.cid);
+    volumes.set(chunk.cid, chunk);
   }
-  return [volume({ chunks: chunks.map((chunk) => chunk.cid), size, type }), ...chunks];
+  return [volume({ chunks, size, type }), ...volumes.values()];
+}
+
+/** The bytes `volumes` hold, as a sponsor counts them. */
+function volumeBytes(volumes: readonly StoreVolume[]): bigint {
+  let size = 0;
+  for (const { entries } of volumes) {
+    for (const text of Object.values(entries)) {
+      size += (text.length / 4) * 3 - (text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0);
+    }
+  }
+  return BigInt(size);
 }
 
 /** A Volume of one block, as a sponsor takes it. */
@@ -595,7 +627,7 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
       const client = clients.get(sponsor);
       let work: SponsorWork;
       try {
-        work = await patiently(
+        work = await ask(
           () =>
             sponsor.requestWork(
               { ...request, ...(client === undefined ? {} : { client }) },
@@ -630,14 +662,18 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
       })) {
         let credit: bigint;
         try {
-          ({ credit } = await patiently(
+          ({ credit } = await ask(
             () => sponsor.submitShare(work.assignment, nonce, signal),
             signal,
           ));
         } catch (error) {
           // The template's block is gone: work on the new one.
           if (refusal(error) === "unknownAssignment" || refusal(error) === "expired") break search;
-          if (refusal(error) === "duplicateShare") continue;
+          if (refusal(error) === "duplicateShare") {
+            // Credited before, its answer lost: it may have been the last one needed.
+            if (await paid(0n, work)) return work.client;
+            continue;
+          }
           throw error;
         }
         shares += 1;
@@ -812,34 +848,44 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
     return { transactionCID: sent.transactionCID };
   }
 
-  /** Resolves once `sponsor` stores the file `volumes` make up, paid for in work. */
+  /**
+   * Resolves once `sponsor` stores the file `volumes` make up, `size` bytes
+   * in all, paid for in work.
+   */
   async function storeAt(
     sponsor: SponsorClient,
     root: string,
     volumes: readonly StoreVolume[],
+    size: bigint,
     signal?: AbortSignal,
   ): Promise<void> {
     progress({ stage: "store", sponsor: sponsor.endpoint, root });
-    const status = () => patiently(() => sponsor.storeStatus(root, signal), signal);
+    const status = () => ask(() => sponsor.storeStatus(root, signal), signal);
     let held: StoreStatus;
     try {
-      held = await patiently(() => sponsor.store(root, volumes, signal), signal);
+      held = await ask(() => sponsor.store(root, volumes, signal), signal);
     } catch (error) {
       // Stored already, or an upload cut short: go on from where it is.
       if (!/root already uploaded/.test(refusal(error) ?? "")) throw error;
       held = await status();
+      // Anyone may have uploaded this root, and listed less than the file.
+      if (held.bytes < size) {
+        throw new WriteError("sponsorUnavailable", "it was given this root without the whole file");
+      }
     }
     if (held.stored) return;
     if (held.credit < held.bytes) {
       const priced = Object.keys(held.needed);
       const chain = priced.includes(options.chain) ? options.chain : priced[0];
       if (chain === undefined) throw new WriteError("sponsorUnavailable", "it sells no storage");
-      await earn(
-        sponsor,
-        { chain, store: root },
-        async () => (await sponsor.storeStatus(root, signal)).credit >= held.bytes,
-        signal,
-      );
+      const paid = async () => (await status()).credit >= held.bytes;
+      try {
+        await earn(sponsor, { chain, store: root }, paid, signal);
+      } catch (error) {
+        // Paid all the same, if an answer was lost or someone else finished paying.
+        signal?.throwIfAborted();
+        if (!unavailable(error) || !(await paid().catch(() => false))) throw error;
+      }
     }
     // Paid: the sponsor pins it on its node.
     for (let poll = 0; poll < PIN_POLLS; poll++) {
@@ -849,24 +895,51 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
     throw new WriteError("sponsorUnavailable", "paid, but the sponsor did not pin it");
   }
 
+  /** What each sponsor says of `root`, asked once: its bytes there when stored, or no answer. */
+  async function survey(root: string, signal?: AbortSignal) {
+    const stored = new Map<SponsorClient, bigint>();
+    const silent = new Set<SponsorClient>();
+    await Promise.all(
+      sponsors.map(async (sponsor) => {
+        const timeout = AbortSignal.timeout(SURVEY_MILLISECONDS);
+        try {
+          const status = await sponsor.storeStatus(
+            root,
+            signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
+          );
+          if (status.stored) stored.set(sponsor, status.bytes);
+        } catch (error) {
+          // A 404 is an answer: it does not store it.
+          if (!(error instanceof SponsorError && error.status === 404)) silent.add(sponsor);
+        }
+      }),
+    );
+    signal?.throwIfAborted();
+    return { stored, silent };
+  }
+
   /**
-   * Stores a file with sponsors not in `holders`, in order, until `copies`
-   * hold it: all that do.
+   * Stores a file with sponsors, in order but those that did not answer the
+   * survey last, until `copies` hold it: all that do.
    */
   async function storeCopies(
     root: string,
     volumes: readonly StoreVolume[],
     copies: number,
-    holders: readonly SponsorClient[],
+    { stored, silent }: Awaited<ReturnType<typeof survey>>,
     signal?: AbortSignal,
   ): Promise<SponsorClient[]> {
-    const holding = [...holders];
+    const size = volumeBytes(volumes);
+    const holding = sponsors.filter((sponsor) => (stored.get(sponsor) ?? -1n) >= size);
+    const others = sponsors.filter((sponsor) => !holding.includes(sponsor));
     let last: unknown;
-    for (const sponsor of sponsors) {
+    for (const sponsor of [
+      ...others.filter((sponsor) => !silent.has(sponsor)),
+      ...others.filter((sponsor) => silent.has(sponsor)),
+    ]) {
       if (holding.length >= copies) break;
-      if (holding.includes(sponsor)) continue;
       try {
-        await storeAt(sponsor, root, volumes, signal);
+        await storeAt(sponsor, root, volumes, size, signal);
         holding.push(sponsor);
       } catch (error) {
         signal?.throwIfAborted();
@@ -897,32 +970,22 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
       bytes,
     );
     const root = volumes[0]!.cid;
-    await storeCopies(root, volumes, copies, [], signal);
+    await storeCopies(root, volumes, copies, await survey(root, signal), signal);
     return root;
   }
 
   async function keep(root: string, copies: number, maxBytes: number, signal?: AbortSignal) {
-    const stored = await Promise.all(
-      sponsors.map(async (sponsor) => {
-        try {
-          return (await patiently(() => sponsor.storeStatus(root, signal), signal)).stored;
-        } catch (error) {
-          signal?.throwIfAborted();
-          if (!unavailable(error)) throw error;
-          return false;
-        }
-      }),
-    );
-    let holders = sponsors.filter((_, index) => stored[index]);
+    const found = await survey(root, signal);
+    let holders = [...found.stored.keys()];
     if (holders.length < copies) {
       // The Volumes as they are stored, so the file keeps its root however it was laid out.
       const volumes = new Map<string, StoreVolume>();
       await readFileFrom(root, maxBytes, signal, (cid, block) =>
         volumes.set(cid, storeVolume(cid, block)),
       );
-      holders = await storeCopies(root, [...volumes.values()], copies, holders, signal);
+      holders = await storeCopies(root, [...volumes.values()], copies, found, signal);
     }
-    return holders.map((sponsor) => sponsor.endpoint);
+    return sponsors.filter((sponsor) => holders.includes(sponsor)).map(({ endpoint }) => endpoint);
   }
 
   const checkMaxBytes = (maxBytes: number) => {

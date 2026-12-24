@@ -3,6 +3,7 @@ import {
   HTTPVolumeTransport,
   VolumeClient,
   VolumeError,
+  VolumeTransportError,
   type HTTPVolumeTransportOptions,
   type VolumeLimits,
 } from "@adalin/lattice-volumes";
@@ -114,6 +115,23 @@ async function readFile(
   return new Blob([bytes], { type });
 }
 
+/** `wait`, or `signal`'s reason as soon as it aborts. */
+async function unlessAborted(wait: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  let abort = () => {};
+  try {
+    await Promise.race([
+      wait,
+      new Promise((_, reject) => {
+        abort = () => reject(signal!.reason);
+        signal?.addEventListener("abort", abort, { once: true });
+      }),
+    ]);
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
 /** How long a host may take to say it is up before the others go first. */
 const PROBE_MILLISECONDS = 5_000;
 
@@ -123,39 +141,33 @@ const PROBE_MILLISECONDS = 5_000;
  * asked for their health once, at the first read, and tried in the order
  * they answer. A Volume one host does not serve is read from the next, and
  * that host is asked last for the rest of the file; one that failed other
- * than by not having it is asked last from then on.
+ * than by not having it, or being busy, is asked last from then on.
  */
 export function fileReader(
   urls: readonly string[],
   fetch: NonNullable<HTTPVolumeTransportOptions["fetch"]>,
 ) {
-  interface Host {
-    readonly url: string;
-    readonly volumes: VolumeClient;
-  }
-  const hosts: Host[] = urls.map((url) => ({
+  const hosts = urls.map((url) => ({
     url,
     volumes: new VolumeClient(
       new HTTPVolumeTransport(`${url}/volumes`, { fetch, limits: FILE_VOLUME_LIMITS }),
       FILE_VOLUME_LIMITS,
     ),
+    /** Its place among the hosts that answered the probe. */
+    answered: Infinity,
+    /** Its place among the hosts that failed, the last to fail being last; 0 for none. */
+    failed: 0,
   }));
-  /** Every host, those that answered first in front. */
-  const order = [...hosts];
-  let answered = 0;
-  const last = (list: Host[], host: Host) => {
-    list.splice(list.indexOf(host), 1);
-    list.push(host);
-  };
-  const probe = async (host: Host) => {
+  let answers = 0;
+  let failures = 0;
+  const probe = async (host: (typeof hosts)[number]) => {
     const response = await fetch(`${host.url}/health`, {
       cache: "no-store",
       signal: AbortSignal.timeout(PROBE_MILLISECONDS),
     });
     void response.body?.cancel().catch(() => {});
     if (!response.ok) throw new Error(`${host.url} is not healthy`);
-    order.splice(order.indexOf(host), 1);
-    order.splice(answered++, 0, host);
+    host.answered = ++answers;
   };
   let probed: Promise<unknown> | undefined;
 
@@ -166,9 +178,10 @@ export function fileReader(
     onVolume?: (cid: string, block: Uint8Array) => void,
   ): Promise<Blob> => {
     // The first answer is enough to start; with none, the order given stands.
-    if (hosts.length > 1) await (probed ??= Promise.any(hosts.map(probe)).catch(() => {}));
-    signal?.throwIfAborted();
-    const mine = [...order];
+    if (hosts.length > 1) {
+      await unlessAborted((probed ??= Promise.any(hosts.map(probe)).catch(() => {})), signal);
+    }
+    const mine = [...hosts].sort((a, b) => a.failed - b.failed || a.answered - b.answered || 0);
     const get = async (cid: string, chunkSignal?: AbortSignal) => {
       let failure: unknown;
       for (const host of [...mine]) {
@@ -177,8 +190,11 @@ export function fileReader(
         } catch (error) {
           chunkSignal?.throwIfAborted();
           const absent = error instanceof VolumeError && error.code === "not-found";
-          last(mine, host);
-          if (!absent) last(order, host);
+          const busy =
+            error instanceof VolumeTransportError && (error.status === 429 || error.status === 503);
+          mine.splice(mine.indexOf(host), 1);
+          mine.push(host);
+          if (!absent && !busy) host.failed = ++failures;
           // A host that broke says more than one that has no copy.
           if (failure === undefined || !absent) failure = error;
         }
