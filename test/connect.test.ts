@@ -1270,7 +1270,10 @@ function discoveryWorld(names: string[], given = 0) {
     }
     if (url.pathname.endsWith("/terms")) {
       if (url.origin === NODE) return json({ error: "no route" }, 404);
-      return json({ address: addresses.get(name) ?? `bafy${name}`, storage: {} });
+      return json({
+        address: addresses.get(name) ?? `bafy${name}`,
+        storageRates: { "Nexus/app": 1024 },
+      });
     }
     return w.fetch(
       url.pathname.startsWith("/sponsor/") ? url.href.replace("/sponsor/", "/") : url,
@@ -1504,7 +1507,7 @@ test("at most 8 hosts are taken, from every node, and only those that sell stora
   };
   w.announced.splice(8);
   w.instead.answer = (name, path) =>
-    path === "/sponsor/terms" && name !== "h11" ? { address: name } : undefined;
+    path === "/sponsor/terms" && name !== "h11" ? { address: name, storageRates: {} } : undefined;
   const chain = await connect({ ...options(fetch, []), node: [NODE, second], discover: true });
   await chain.put(new Uint8Array([1]));
   assert.deepEqual(w.paid(), ["h11"]);

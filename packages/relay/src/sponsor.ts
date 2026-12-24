@@ -296,10 +296,11 @@ export class SponsorClient {
   }
 
   async terms(signal?: AbortSignal): Promise<SponsorTerms> {
-    const { address, storage } = await this.#call("terms", undefined, signal);
+    const { address, storageRates } = await this.#call("terms", undefined, signal);
     return {
       ...(typeof address === "string" ? { address } : {}),
-      storesFiles: storage !== null && typeof storage === "object",
+      // Every version lists its rates, and none when it sells no storage.
+      storesFiles: Object.keys(storageRates ?? {}).length > 0,
     };
   }
 
