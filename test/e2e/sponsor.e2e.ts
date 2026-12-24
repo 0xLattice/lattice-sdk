@@ -48,7 +48,7 @@ if (bin === undefined || sponsorBin === undefined) {
 const run = promisify(execFile);
 const sponsorKey = accountFromPrivateKey(generatePrivateKey());
 const user = accountFromPrivateKey(generatePrivateKey());
-const processes: ChildProcess[] = [];
+const processes = new Map<string, ChildProcess>();
 let directory: string;
 
 interface Node {
@@ -98,7 +98,7 @@ function start(name: string, executable: string, args: string[]): void {
   child.once("error", (error) => {
     throw error;
   });
-  processes.push(child);
+  processes.set(name, child);
 }
 
 async function startNode(name: string, peers: string[]): Promise<Node> {
@@ -231,6 +231,32 @@ async function stateGet(volumes: VolumeClient, rootCID: string, key: string) {
   return node.value;
 }
 
+async function startSponsor(name: string, node: Node, key: typeof sponsorKey): Promise<string> {
+  const keyFile = join(directory, `${name}.key`);
+  writeFileSync(
+    keyFile,
+    JSON.stringify({ privateKey: bytesToHex(key.privateKey), publicKey: key.publicKey }),
+    { mode: 0o600 },
+  );
+  const port = await freePort();
+  start(name, sponsorBin!, [
+    ...["--node", node.operator, "--cookie-file", node.cookie, "--key", keyFile],
+    ...["--share-work", "2^8", "--port", String(port)],
+    ...["--sell-storage", "--storage-rate", "Nexus=1000000"],
+    ...["--storage-file", join(directory, `${name}-storage.json`)],
+  ]);
+  return `http://127.0.0.1:${port}`;
+}
+
+/** Ends the process started as `name`, as a host that is gone. */
+async function stop(name: string): Promise<void> {
+  const child = processes.get(name)!;
+  processes.delete(name);
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  child.kill("SIGKILL");
+  await exited;
+}
+
 before(async () => {
   directory = mkdtempSync(join(tmpdir(), "lattice-sdk-e2e-"));
   writer = await startNode("writer", []);
@@ -239,29 +265,13 @@ before(async () => {
     await mineOnce();
     return (await balance(writer, sponsorKey.address)) > 0n || undefined;
   }, "a funded sponsor");
-  const keyFile = join(directory, "sponsor.key");
-  writeFileSync(
-    keyFile,
-    JSON.stringify({
-      privateKey: bytesToHex(sponsorKey.privateKey),
-      publicKey: sponsorKey.publicKey,
-    }),
-    { mode: 0o600 },
-  );
-  const port = await freePort();
-  start("sponsor", sponsorBin, [
-    ...["--node", writer.operator, "--cookie-file", writer.cookie, "--key", keyFile],
-    ...["--share-work", "2^8", "--port", String(port)],
-    ...["--sell-storage", "--storage-rate", "Nexus=1000000"],
-    ...["--storage-file", join(directory, "sponsor-storage.json")],
-  ]);
-  sponsorURL = `http://127.0.0.1:${port}`;
+  sponsorURL = await startSponsor("sponsor", writer, sponsorKey);
   sponsor = new SponsorClient(sponsorURL);
   reader = await startNode("reader", [`${writer.key}@127.0.0.1:${writer.overlay}`]);
 });
 
 after(async () => {
-  for (const child of processes.reverse()) {
+  for (const child of [...processes.values()].reverse()) {
     if (child.exitCode !== null || child.signalCode !== null) continue;
     const exited = new Promise((resolve) => child.once("exit", resolve));
     child.kill("SIGTERM");
@@ -384,4 +394,63 @@ test("connect: a coinless visitor writes, reads back and pins a file, all paid i
     mining = false;
     await miner;
   }
+});
+
+// Last: it ends the writer.
+test("connect: a file is read through a node that does not store it, and outlives its first host", async () => {
+  let mining = true;
+  const miner = (async () => {
+    while (mining) await mineOnce().catch(() => {});
+  })();
+  const secondURL = await startSponsor(
+    "second",
+    reader,
+    accountFromPrivateKey(generatePrivateKey()),
+  );
+  const image = new Uint8Array(randomBytes(CHUNK_BYTES + 4096));
+  let root: string;
+  try {
+    const first = await connect({
+      chain: "Nexus",
+      node: writer.publicReads,
+      sponsors: [sponsorURL],
+      key: generatePrivateKey(),
+    });
+    root = await first.put(image, { type: "image/png" });
+    // Stored already: done, not refused.
+    assert.equal(await first.put(image, { type: "image/png" }), root);
+
+    // The reader's node stores no copy, and finds one among its peers.
+    const far = await connect({
+      chain: "Nexus",
+      node: reader.publicReads,
+      sponsors: [sponsorURL, secondURL],
+      key: generatePrivateKey(),
+    });
+    const file = await until(() => far.getFile(root), "the file through the reader");
+    assert.deepEqual(new Uint8Array(await file.arrayBuffer()), image);
+
+    await until(
+      async () => (await fetch(`${secondURL}/terms`)).ok || undefined,
+      "a second sponsor",
+    );
+    assert.deepEqual(await far.keep(root), [sponsorURL]);
+    assert.deepEqual(await far.keep(root, { copies: 2 }), [sponsorURL, secondURL]);
+  } finally {
+    mining = false;
+    await miner;
+  }
+
+  await stop("sponsor");
+  await stop("writer");
+  const left = await connect({
+    chain: "Nexus",
+    node: reader.publicReads,
+    mirrors: [writer.publicReads],
+    sponsors: [sponsorURL, secondURL],
+    key: generatePrivateKey(),
+  });
+  const file = await left.getFile(root);
+  assert.deepEqual(new Uint8Array(await file.arrayBuffer()), image);
+  assert.deepEqual(await left.keep(root), [secondURL]);
 });

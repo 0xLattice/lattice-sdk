@@ -19,11 +19,12 @@ rejects when that node does not host the chain.
 | ---------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
 | `chain`                      | required                         | The chain's path, as `Nexus/testnet`.                                                                                                        |
 | `node`                       | required                         | One node's public read URL, or several. All are read from; the first takes writes ([What the nodes must offer](#what-the-nodes-must-offer)). |
+| `mirrors`                    | none                             | More public read URLs to read files from ([Reading from the nearest host](#reading-from-the-nearest-host)).                                  |
 | `genesis`                    | none                             | The CID of the chain's first block. Every tip read must link back to it. Give this or `checkpoint`, not both.                                |
 | `checkpoint`                 | none                             | The CID of a later block to link back to instead ([Keeping a checkpoint fresh](#keeping-a-checkpoint-fresh)).                                |
 | `maxHeaders`                 | 2,000                            | The most blocks one read walks back, with a byte budget of 4 KiB for each (8 MiB).                                                           |
 | `minAgree`                   | 2 with several nodes, 1 with one | How many nodes must hold a tip before it is read ([Several nodes](#several-nodes)).                                                          |
-| `sponsors`                   | none                             | lattice-sponsor URLs, tried in order, that pay fees for proof of work ([Sponsors](#sponsors)).                                               |
+| `sponsors`                   | none                             | lattice-sponsor URLs, tried in order, that pay fees and store files for proof of work ([Sponsors](#sponsors)). One URL for each sponsor.     |
 | `key`                        | a key made and kept by `connect` | The writer's Ed25519 private key: 32 bytes, or 64 hex digits ([Keys](#keys)).                                                                |
 | `storageKey`                 | `lattice-sdk/key/<chain>`        | The `localStorage` name of the key `connect` keeps.                                                                                          |
 | `maxFee`                     | `10n`                            | The most a write without sponsors pays from the key's own balance.                                                                           |
@@ -40,15 +41,16 @@ Passing both `genesis` and `checkpoint`, an empty `node`, a `minAgree` outside
 
 `connect` resolves to a `Chain`:
 
-| Member                                | Returns               | Meaning                                                                                                                          |
-| ------------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `chain`                               | `string`              | The chain's path.                                                                                                                |
-| `address`                             | `string`              | The writer's address.                                                                                                            |
-| `get(key, { signal })`                | `string \| undefined` | The value under `key` at the tip.                                                                                                |
-| `list(prefix, { limit, signal })`     | `{ key, value }[]`    | The entries whose keys start with `prefix` (all keys when omitted), in key order. `limit` is a positive integer, 100 by default. |
-| `set(key, value, { signal })`         | `{ transactionCID }`  | Writes a string value. Resolves once the first node shows the write in a block.                                                  |
-| `put(data, { type, signal })`         | `string`              | Stores a `Uint8Array` or `Blob` through a sponsor and resolves to its root CID ([Files](#files)).                                |
-| `getFile(root, { maxBytes, signal })` | `Blob`                | Reads a stored file back, with the type it was stored with.                                                                      |
+| Member                                     | Returns               | Meaning                                                                                                                          |
+| ------------------------------------------ | --------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `chain`                                    | `string`              | The chain's path.                                                                                                                |
+| `address`                                  | `string`              | The writer's address.                                                                                                            |
+| `get(key, { signal })`                     | `string \| undefined` | The value under `key` at the tip.                                                                                                |
+| `list(prefix, { limit, signal })`          | `{ key, value }[]`    | The entries whose keys start with `prefix` (all keys when omitted), in key order. `limit` is a positive integer, 100 by default. |
+| `set(key, value, { signal })`              | `{ transactionCID }`  | Writes a string value. Resolves once the first node shows the write in a block.                                                  |
+| `put(data, { type, copies, signal })`      | `string`              | Stores a `Uint8Array` or `Blob` with `copies` sponsors (1 by default) and resolves to its root CID ([Files](#files)).            |
+| `keep(root, { copies, maxBytes, signal })` | `string[]`            | Stores a file again where copies are missing; resolves to the sponsors that store it ([Keeping copies](#keeping-copies)).        |
+| `getFile(root, { maxBytes, signal })`      | `Blob`                | Reads a stored file back, with the type it was stored with.                                                                      |
 
 Writes and uploads from one `connect` run one at a time, so each takes the
 next nonce.
@@ -203,7 +205,8 @@ A share at the sponsor's default `--share-work` of 2^24 hashes takes about
 sells storage (`--sell-storage`), paid for in proof of work, and resolves to
 its root CID. The sponsor pins the file on its node, where it stays until
 the sponsor's operator takes it down; store a file you must keep with more
-than one sponsor, or pin it on a node you run. `type` defaults to the blob's own type, else
+than one sponsor ([Keeping copies](#keeping-copies)), or pin it on a node you
+run. `type` defaults to the blob's own type, else
 `application/octet-stream`, and is at most 255 characters.
 
 Files are laid out as
@@ -214,8 +217,8 @@ Files are laid out as
 | Up to 1 MiB | One block `{ type, size, bytes }`.                                             |
 | Over 1 MiB  | A root `{ type, size, chunks }` naming one `{ bytes }` Volume per 1 MiB chunk. |
 
-`getFile(root, { maxBytes })` reads a file back as a `Blob`, from the nodes
-that hold the tip, each in turn until one serves it.
+`getFile(root, { maxBytes })` reads a file back as a `Blob`, from the `node`s
+and `mirrors`.
 
 - The root and every chunk are checked against their CIDs, their place and
   their length. A holder can fail to serve a file but cannot serve other
@@ -225,6 +228,63 @@ that hold the tip, each in turn until one serves it.
 - A chunk that fails stops the others.
 - For a file over 1 MiB, the CID alone fetched from a node's `/volumes` is
   only its root, which lists the chunks.
+
+### Reading from the nearest host
+
+A file's CID proves its bytes, so any host will do, and files need no
+agreement between nodes. `mirrors` lists more hosts to read them from: the
+public read URL of any lattice-node, whichever chains it hosts.
+
+```ts
+const chain = await connect({
+  chain: "Nexus/app",
+  node: "https://a.example",
+  mirrors: ["https://b.example", "https://c.example"],
+  sponsors: ["https://a.example/sponsor", "https://b.example/sponsor"],
+});
+image.src = URL.createObjectURL(await chain.getFile(root));
+```
+
+- The first file read asks every host for `/health` and takes them in the
+  order they answer, for as long as the page is open.
+- A Volume one host does not serve, or serves wrong, is read from the next.
+  Chunks already read are kept.
+- A node asked for a Volume it does not hold looks for it among its peers,
+  unless its operator turned that off (`--public-read-fetches 0`). So a
+  nearby node can serve a file that only a distant one stores.
+- Nodes mark Volumes as never changing, so the browser, and any HTTP cache in
+  front of a node, may keep them.
+
+### Keeping copies
+
+One sponsor is one operator, who can go offline or take the file down. Give
+several `sponsors`, of different operators, and ask for more copies:
+
+```ts
+const root = await chain.put(photo, { copies: 2 });
+
+// Later, from anywhere with the root: replace the copies that are gone.
+const holders = await chain.keep(root, { copies: 2 });
+```
+
+- `put` tries the sponsors in order until `copies` of them store the file.
+  Each is paid in work of its own, so two copies take twice the work.
+- `keep` asks every sponsor whether it stores the file. If fewer than
+  `copies` do, it reads the file as `getFile` does, and stores
+  it with others under the same root. If enough do, it costs nothing.
+- When fewer than `copies` can store it, both fail `sponsorUnavailable`, and
+  the message says how many copies there are. Those copies stay: call again
+  to pay only for the missing ones.
+- A sponsor out of reach counts as a missing copy. If it comes back, there is
+  one copy more than you asked for.
+- `copies` above the number of `sponsors` rejects with `RangeError`.
+
+`keep` runs when you call it: nothing watches a file in between. It also
+needs one copy that a `node` or mirror can still serve. When every copy is gone, only
+someone who has the bytes can `put` them again.
+
+A sponsor that says it stores a file is taken at its word. To see that a file
+can be read, read it with `getFile`.
 
 ### Upgrading from 0.2.0
 
@@ -267,7 +327,7 @@ A failed write or upload is a `WriteError` with a `code`:
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | `insufficientBalance` | No sponsor was given and the key cannot pay the fee itself.                                                                     |
 | `rejected`            | The chain refused the write: its policy, or the key's value changed under it.                                                   |
-| `sponsorUnavailable`  | No sponsor could take the work, sign or pay.                                                                                    |
+| `sponsorUnavailable`  | No sponsor could take the work, sign or pay, or fewer than `copies` stored a file.                                              |
 | `refused`             | The node's own policy would not take the transaction (its fee floor, or public submit being off), or the fee is above `maxFee`. |
 | `notConfirmed`        | Sent, but not in a block before `confirmTimeoutMilliseconds`.                                                                   |
 

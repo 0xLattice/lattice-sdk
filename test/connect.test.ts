@@ -914,3 +914,202 @@ test("a chunk that fails stops the other chunks being fetched", async () => {
   await assert.rejects(chain.getFile(root));
   assert.equal(hungSignal?.aborted, true);
 });
+
+/**
+ * Sponsors that store what they are sent and paid for, one share a file, and
+ * hosts of public reads at `https://<name>.example.org`, each serving what
+ * the sponsor of its name stores. A name in `down` answers nothing.
+ */
+function storageWorld(names: string[]) {
+  const held = new Map(names.map((name) => [name, new Map<string, Uint8Array>()]));
+  const roots = new Map(names.map((name) => [name, new Set<string>()]));
+  const pending = new Map<string, { root: string; volumes: any[] }>();
+  const down = new Set<string>();
+  const { fetch: chainFetch, requests } = world();
+  const status = (name: string, root: string) => {
+    const stored = roots.get(name)!.has(root);
+    if (!stored && pending.get(name)?.root !== root) {
+      return json({ error: { message: "unknownUpload" } }, 404);
+    }
+    const credit = stored ? "10" : "0";
+    return json({ root, bytes: "10", needed: stored ? {} : { "Nexus/app": "1" }, credit, stored });
+  };
+  const fetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input));
+    const name = url.host.split(".")[0]!;
+    const files = held.get(name);
+    if (files === undefined) return chainFetch(input, init);
+    const path = url.pathname;
+    const body = init?.body === undefined ? undefined : JSON.parse(String(init.body));
+    if (down.has(name)) {
+      requests.push({ host: name, path, body });
+      return json({ error: { message: "down" } }, 502);
+    }
+    if (path === "/store") {
+      requests.push({ host: name, path, body });
+      if (roots.get(name)!.has(body.root) || pending.get(name)?.root === body.root) {
+        return json({ error: { message: "root already uploaded" } }, 409);
+      }
+      pending.set(name, body);
+      return status(name, body.root);
+    }
+    if (path.startsWith("/store/")) return status(name, path.slice("/store/".length));
+    if (path === "/shares") {
+      requests.push({ host: name, path, body });
+      const { root, volumes } = pending.get(name)!;
+      pending.delete(name);
+      roots.get(name)!.add(root);
+      for (const { cid, entries } of volumes) {
+        files.set(cid, new Uint8Array(Buffer.from(entries[cid], "base64")));
+      }
+      return json({ credit: "0" });
+    }
+    if (path === "/health") return json({});
+    if (path.startsWith("/volumes/")) {
+      requests.push({ host: name, path, body });
+      const cid = decodeURIComponent(path.slice("/volumes/".length));
+      const bytes = files.get(cid);
+      if (bytes === undefined) return json({ error: "not found" }, 404);
+      return new Response(encodeVolumeArchive({ rootCID: cid, entries: [{ cid, bytes }] }), {
+        headers: { "Content-Type": "application/vnd.lattice.volume" },
+      });
+    }
+    return chainFetch(input, init);
+  };
+  const lose = (name: string) => {
+    held.get(name)!.clear();
+    roots.get(name)!.clear();
+  };
+  const urls = names.map((name) => `https://${name}.example.org`);
+  const paid = () => requests.filter((r) => r.path === "/shares").map((r) => r.host);
+  return { fetch, requests, held, roots, pending, down, lose, urls, paid };
+}
+
+test("put stores as many copies as asked, past a sponsor that is down", async () => {
+  const w = storageWorld(["one", "two", "three"]);
+  w.down.add("one");
+  const chain = await connect(options(w.fetch, w.urls));
+  const root = await chain.put(new Uint8Array([1, 2, 3]), { copies: 2 });
+  assert.deepEqual(w.paid(), ["two", "three"]);
+  assert.deepEqual(await chain.keep(root, { copies: 2 }), [w.urls[1], w.urls[2]]);
+});
+
+test("too few copies fails with how many there are, and asked again pays only for the rest", async () => {
+  const w = storageWorld(["one", "two"]);
+  w.down.add("two");
+  const chain = await connect(options(w.fetch, w.urls));
+  const put = () => chain.put(new Uint8Array([1, 2, 3]), { copies: 2 });
+  await assert.rejects(put(), (error: WriteError) => {
+    assert.equal(error.code, "sponsorUnavailable");
+    assert.match(error.message, /1 of 2 copies/);
+    return true;
+  });
+  w.down.clear();
+  await put();
+  assert.deepEqual(w.paid(), ["one", "two"]);
+});
+
+test("an upload cut short before it was paid for is taken up again", async () => {
+  const w = storageWorld(["one"]);
+  const chain = await connect(options(w.fetch, w.urls));
+  const bytes = new Uint8Array([1, 2, 3]);
+  const stop = new AbortController();
+  const cut = await connect({
+    ...options(w.fetch, w.urls),
+    onProgress: ({ stage }) => stage === "work" && stop.abort(new Error("page closed")),
+  });
+  await assert.rejects(cut.put(bytes, { signal: stop.signal }), /page closed/);
+  assert.equal(w.pending.size, 1);
+  assert.equal(w.paid().length, 0);
+  const root = await chain.put(bytes);
+  assert.ok(w.roots.get("one")!.has(root));
+});
+
+test("keep costs nothing while there are enough copies, and replaces one that is lost", async () => {
+  const w = storageWorld(["one", "two", "three"]);
+  const chain = await connect({ ...options(w.fetch, w.urls), mirrors: w.urls });
+  // Two chunks, the type in a case a Blob would not keep.
+  const data = new Uint8Array((1 << 20) + 5).fill(7);
+  const root = await chain.put(data, { type: "Image/PNG", copies: 2 });
+  assert.deepEqual(await chain.keep(root, { copies: 2 }), [w.urls[0], w.urls[1]]);
+  assert.equal(w.paid().length, 2);
+  w.lose("one");
+  w.down.add("one");
+  assert.deepEqual(await chain.keep(root, { copies: 2 }), [w.urls[1], w.urls[2]]);
+  assert.deepEqual(w.paid(), ["one", "two", "three"]);
+  // The new copy is whole, under the same root.
+  w.lose("two");
+  const file = await chain.getFile(root);
+  assert.deepEqual(new Uint8Array(await file.arrayBuffer()), data);
+});
+
+test("keep fails when no host serves the file any more", async () => {
+  const w = storageWorld(["one", "two"]);
+  const chain = await connect({ ...options(w.fetch, w.urls), mirrors: w.urls });
+  const root = await chain.put(new Uint8Array([1]));
+  w.lose("one");
+  await assert.rejects(chain.keep(root), /not found/);
+});
+
+test("copies must be from 1 to the number of sponsors, one sponsor given twice being one", async () => {
+  const w = storageWorld(["one"]);
+  const chain = await connect(options(w.fetch, [w.urls[0]!, `${w.urls[0]}/`]));
+  for (const copies of [0, 1.5, 2]) {
+    await assert.rejects(chain.put(new Uint8Array([1]), { copies }), RangeError);
+    await assert.rejects(chain.keep("bafyroot", { copies }), RangeError);
+  }
+});
+
+test("a file is read from the host that answers first, and moves to another when that one fails partway", async () => {
+  const w = storageWorld(["slow", "fast"]);
+  const data = new Uint8Array(3 << 20).map((_, i) => i % 251);
+  const writer = await connect(options(w.fetch, w.urls));
+  const root = await writer.put(data, { copies: 2 });
+  let fromFast = 0;
+  let breakAfter = Infinity;
+  const fetch = async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.host === "slow.example.org" && url.pathname === "/health") {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (url.host === "fast.example.org" && url.pathname.startsWith("/volumes/")) {
+      if (++fromFast > breakAfter) throw new TypeError("fetch failed");
+    }
+    // The chain's own node is far away too.
+    if (url.origin === NODE && url.pathname === "/health") throw new TypeError("fetch failed");
+    return w.fetch(input, init);
+  };
+  const read = async () => {
+    w.requests.length = 0;
+    const reader = await connect({ ...options(fetch), mirrors: w.urls });
+    const file = await reader.getFile(root);
+    assert.deepEqual(new Uint8Array(await file.arrayBuffer()), data);
+    return w.requests.filter((r) => r.path.startsWith("/volumes/")).map((r) => r.host);
+  };
+  assert.deepEqual(await read(), ["fast", "fast", "fast", "fast"]);
+  fromFast = 0;
+  breakAfter = 2;
+  const hosts = await read();
+  assert.equal(hosts.filter((host) => host === "fast").length, 2);
+  assert.ok(hosts.includes("slow"));
+});
+
+test("a mirror that serves other bytes is passed over", async () => {
+  const w = storageWorld(["bad", "good"]);
+  const chain = await connect({ ...options(w.fetch, w.urls), mirrors: w.urls });
+  const root = await chain.put(new Uint8Array([1, 2, 3]), { copies: 2 });
+  const fetch = async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (url.host === "bad.example.org" && url.pathname.startsWith("/volumes/")) {
+      return new Response(new Uint8Array([0, 1, 0, 1, 97, 0, 0, 0, 1, 9]), {
+        headers: { "Content-Type": "application/vnd.lattice.volume" },
+      });
+    }
+    return w.fetch(input, init);
+  };
+  const reader = await connect({ ...options(fetch), mirrors: w.urls });
+  assert.deepEqual(
+    new Uint8Array(await (await reader.getFile(root)).arrayBuffer()),
+    new Uint8Array([1, 2, 3]),
+  );
+});
