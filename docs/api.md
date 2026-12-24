@@ -359,6 +359,7 @@ for you.
 | `requestWork`        | `({ client?, chain?, pay?, store? }, signal?) => Promise<SponsorWork>`                                       | A nonce range to grind. Without `store`, its shares buy `chain`'s fee; with `store`, they pay for that upload. |
 | `submitShare`        | `(assignment: string, nonce: bigint, signal?) => Promise<{ credit }>`                                        | Posts one share; answers the client's credit on that chain.                                                    |
 | `sponsorTransaction` | `(client: string, draft: TransactionBody, pay?: bigint, signal?) => Promise<{ body, signatures, fee, pay }>` | The sponsor's co-signature on `draft`, paid from the client's credit.                                          |
+| `terms`              | `(signal?) => Promise<SponsorTerms>`                                                                         | The sponsor's address, and whether it sells storage.                                                           |
 | `store`              | `(root: string, volumes: readonly StoreVolume[], signal?) => Promise<StoreStatus>`                           | Hands over an upload to be paid for in work.                                                                   |
 | `storeStatus`        | `(root: string, signal?) => Promise<StoreStatus>`                                                            | Whether an upload is paid for and pinned. A pin lasts until the sponsor's operator takes it down.              |
 | `grind`              | `(work, signal?) => AsyncGenerator<bigint>`                                                                  | The shares in `work`'s range, in nonce order, on the calling thread.                                           |
@@ -409,12 +410,12 @@ await relay.submit(transactionPayload({ ...signatures, [own.publicKey]: own.sign
 
 `SponsorClient` covers part of what a sponsor serves: work for a fee or for
 storage, shares, the co-signature and uploads. It has no call for a
-sponsor's terms, coin payments, funds, payouts or serving standing
-(`GET /terms`, `POST /pay`, `GET /fund`, `GET /earnings`, and the `peer` and
+sponsor's rates, coin payments, funds, payouts or serving standing
+(`GET /terms` in full, `POST /pay`, `GET /fund`, `GET /earnings`, and the `peer` and
 `payTo` options of `POST /work`). The whole service is in the
 [lattice-sponsor API](https://github.com/0xLattice/lattice-sponsor/blob/main/docs/api.md).
 
-Types: `SponsorWork`, `StoreStatus`, `StoreVolume`, `SponsorClientOptions`,
+Types: `SponsorWork`, `SponsorTerms`, `StoreStatus`, `StoreVolume`, `SponsorClientOptions`,
 `SubmitResult`, `HTTPSubmitterOptions`.
 
 ### Errors

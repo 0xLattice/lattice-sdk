@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHTTPServer, request as httpRequest } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -396,6 +397,49 @@ test("connect: a coinless visitor writes, reads back and pins a file, all paid i
   }
 });
 
+test("connect: discover finds the sponsor beside a host, pays it, and reads the file back", async () => {
+  // One origin for a node's public reads and its sponsor at /sponsor, as a host has.
+  const proxy = createHTTPServer((incoming, outgoing) => {
+    const path = incoming.url!;
+    const target = path.startsWith("/sponsor/")
+      ? sponsorURL + path.slice("/sponsor".length)
+      : writer.publicReads + path;
+    const forwarded = httpRequest(
+      target,
+      { method: incoming.method!, headers: { ...incoming.headers, host: new URL(target).host } },
+      (answer) => {
+        outgoing.writeHead(answer.statusCode!, answer.headers);
+        answer.pipe(outgoing);
+      },
+    );
+    forwarded.once("error", () => outgoing.destroy());
+    incoming.pipe(forwarded);
+  });
+  const port = await freePort();
+  await new Promise<void>((resolve) => proxy.listen(port, "127.0.0.1", resolve));
+  let mining = true;
+  const miner = (async () => {
+    while (mining) await mineOnce().catch(() => {});
+  })();
+  try {
+    const chain = await connect({
+      chain: "Nexus",
+      node: `http://127.0.0.1:${port}`,
+      discover: true,
+      key: generatePrivateKey(),
+    });
+    const bytes = new Uint8Array(randomBytes(CHUNK_BYTES + 100));
+    const root = await chain.put(bytes);
+    assert.ok((await sponsor.storeStatus(root)).stored);
+    assert.deepEqual(await chain.keep(root), [`http://127.0.0.1:${port}/sponsor`]);
+  } finally {
+    mining = false;
+    await miner;
+    proxy.closeAllConnections();
+    proxy.close();
+  }
+});
+
 // Last: it ends the writer.
 test("connect: a file is read through a node that does not store it, and outlives its first host", async () => {
   let mining = true;
@@ -434,6 +478,8 @@ test("connect: a file is read through a node that does not store it, and outlive
       async () => (await fetch(`${secondURL}/terms`)).ok || undefined,
       "a second sponsor",
     );
+    // What discovery asks of a host's sponsor.
+    assert.equal((await new SponsorClient(secondURL).terms()).storesFiles, true);
     assert.deepEqual(await far.keep(root), [sponsorURL]);
     assert.deepEqual(await far.keep(root, { copies: 2 }), [sponsorURL, secondURL]);
   } finally {

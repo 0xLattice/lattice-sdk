@@ -1238,3 +1238,306 @@ test("a host without the file is passed over for the rest of it; a broken one fr
     assert.equal(near(), broken ? 1 : 2);
   }
 });
+
+/**
+ * `storageWorld` whose names after the first `given` are found, not given:
+ * the node names them as hosts of the chain, each with a sponsor of its own
+ * address at `/sponsor`.
+ */
+function discoveryWorld(names: string[], given = 0) {
+  const w = storageWorld(names);
+  const asked: string[] = [];
+  const announced = names.slice(given).map((name) => `https://${name}.example.org`);
+  const addresses = new Map<string, string>();
+  /** Answers some requests in place of the host. */
+  const instead: { answer?: (name: string, path: string) => unknown } = {};
+  const fetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input));
+    const name = url.host.split(".")[0]!;
+    asked.push(`${name}${url.pathname}`);
+    // No host but the node the caller chose may send a request elsewhere.
+    if (url.origin !== NODE) assert.equal(init?.redirect, "error", url.href);
+    const answer = await instead.answer?.(name, url.pathname);
+    if (answer instanceof Response) return answer;
+    if (answer !== undefined) return json(answer);
+    if (w.down.has(name)) return json({ error: "down" }, 502);
+    if (url.pathname === "/api/chain/endpoints") {
+      return json({ chainPath: CHAIN, endpoints: announced, submitEndpoints: [] });
+    }
+    if (url.pathname === "/api/chain/genesis") return json({ genesisHash: "bafynexus" });
+    if (url.pathname === "/api/chain/info") {
+      return json({ chain: CHAIN, height: "7", genesisHash: "bafynexus", minRelayFee: "1" });
+    }
+    if (url.pathname.endsWith("/terms")) {
+      if (url.origin === NODE) return json({ error: "no route" }, 404);
+      return json({
+        address: addresses.get(name) ?? `bafy${name}`,
+        storageRates: { "Nexus/app": 1024 },
+      });
+    }
+    return w.fetch(
+      url.pathname.startsWith("/sponsor/") ? url.href.replace("/sponsor/", "/") : url,
+      init,
+    );
+  };
+  return { ...w, fetch, asked, addresses, announced, instead };
+}
+
+test("with one node and discover, a file is stored, kept and read with hosts it finds", async () => {
+  const w = discoveryWorld(["one", "two", "three"]);
+  const chain = await connect({ ...options(w.fetch, []), discover: true });
+  const data = new Uint8Array((1 << 20) + 5).fill(7);
+  const root = await chain.put(data, { copies: 2 });
+  assert.deepEqual(w.paid(), ["one", "two"]);
+  assert.deepEqual(new Uint8Array(await (await chain.getFile(root)).arrayBuffer()), data);
+  w.lose("one");
+  w.down.add("one");
+  // Another visitor, who knows only the root.
+  const other = await connect({ ...options(w.fetch, []), discover: true });
+  assert.deepEqual(await other.keep(root, { copies: 2 }), [
+    "https://two.example.org/sponsor",
+    "https://three.example.org/sponsor",
+  ]);
+  assert.deepEqual(w.paid(), ["one", "two", "three"]);
+});
+
+test("hosts are not looked for while those given are enough, nor ever without discover", async () => {
+  const w = discoveryWorld(["one", "two"], 1);
+  const given = { ...options(w.fetch, [w.urls[0]!]), mirrors: [w.urls[0]!] };
+  const chain = await connect({ ...given, discover: true });
+  const root = await chain.put(new Uint8Array([1]));
+  await chain.getFile(root);
+  await chain.keep(root);
+  const looked = () => w.asked.some((request) => /endpoints|^two/.test(request));
+  assert.equal(looked(), false);
+  w.lose("one");
+  const closed = await connect(given);
+  await assert.rejects(closed.getFile(root));
+  await assert.rejects(closed.keep(root));
+  assert.equal(looked(), false);
+  await assert.rejects(chain.getFile(root));
+  assert.equal(looked(), true);
+});
+
+test("a found sponsor that is one already known, by its address, is not a second copy", async () => {
+  const w = discoveryWorld(["one", "two", "three"], 1);
+  w.addresses.set("two", "bafyone");
+  const chain = await connect({ ...options(w.fetch, [w.urls[0]!]), discover: true });
+  await chain.put(new Uint8Array([1]), { copies: 2 });
+  assert.deepEqual(w.paid(), ["one", "three"]);
+  await assert.rejects(chain.put(new Uint8Array([2]), { copies: 3 }), /2 of 3 copies/);
+});
+
+test("found hosts are never asked for the chain's state or to pay for a write", async () => {
+  const w = discoveryWorld(["one"]);
+  const chain = await connect({ ...options(w.fetch, []), discover: true });
+  await chain.put(new Uint8Array([1]));
+  w.asked.length = 0;
+  await chain.get("hello");
+  await assert.rejects(chain.set("a", "b"), { code: "insufficientBalance" });
+  assert.deepEqual(
+    w.asked.filter((request) => request.startsWith("one")),
+    [],
+  );
+});
+
+test("a found sponsor that says it stores a file it does not serve is no copy", async () => {
+  const w = discoveryWorld(["liar", "good"]);
+  w.instead.answer = (name, path) => {
+    const root = path.split("/store/")[1];
+    return name === "liar" && root !== undefined
+      ? { root, bytes: "99999999", needed: {}, credit: "99999999", stored: true }
+      : undefined;
+  };
+  const chain = await connect({ ...options(w.fetch, []), discover: true });
+  const root = await chain.put(new Uint8Array([1]));
+  assert.deepEqual(w.paid(), ["good"]);
+  assert.deepEqual(await chain.keep(root), ["https://good.example.org/sponsor"]);
+});
+
+test("keep repairs the copy at a sponsor given before it asks found ones", async () => {
+  const w = discoveryWorld(["one", "two", "three"], 2);
+  const given = options(w.fetch, [w.urls[0]!, w.urls[1]!]);
+  const chain = await connect({ ...given, mirrors: w.urls.slice(0, 2), discover: true });
+  const root = await chain.put(new Uint8Array([1]), { copies: 2 });
+  w.lose("one");
+  assert.deepEqual(await chain.keep(root, { copies: 2 }), [w.urls[0], w.urls[1]]);
+  assert.deepEqual(w.paid(), ["one", "two", "one"]);
+  // Nor does one that did not answer once give way to a stranger.
+  w.lose("one");
+  let busy = 1;
+  w.instead.answer = (name, path) =>
+    name === "one" && path.startsWith("/store/") && busy-- > 0
+      ? json({ error: { message: "busy" } }, 503)
+      : undefined;
+  await chain.keep(root, { copies: 2 });
+  assert.deepEqual(w.paid(), ["one", "two", "one", "one"]);
+  assert.ok(!w.asked.some((request) => request.startsWith("three/sponsor")));
+});
+
+test("a found sponsor cannot keep an upload waiting, nor charge more than the file", async (t: TestContext) => {
+  for (const [path, answer] of [
+    // Work with no share in it, for ever.
+    [
+      "/sponsor/work",
+      {
+        client: "c".repeat(96),
+        assignment: "w.1",
+        prefixHex: "00ff",
+        shareTarget: "0",
+        startNonce: "0",
+        count: "18446744073709551615",
+        fee: "0",
+        pay: "0",
+        sharesForFee: "0",
+        expiresInMilliseconds: "999999999999",
+      },
+    ],
+    [
+      "/sponsor/store",
+      { root: "bafy", bytes: "999999", needed: { "Nexus/app": "9" }, credit: "0", stored: false },
+    ],
+  ] as const) {
+    const w = discoveryWorld(["bad", "good"]);
+    w.instead.answer = (name, asked) => (name === "bad" && asked === path ? answer : undefined);
+    const chain = await connect({ ...options(w.fetch, []), discover: true });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let done = false;
+    const putting = chain.put(new Uint8Array([1])).finally(() => (done = true));
+    for (let tick = 0; tick < 200 && !done; tick++) {
+      for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(1_000);
+    }
+    t.mock.timers.reset();
+    assert.ok(done, `${path} held up the upload`);
+    await putting;
+    assert.deepEqual(w.paid(), ["good"]);
+  }
+});
+
+test("a found sponsor that gives another's address does not keep that one from being used", async () => {
+  const w = discoveryWorld(["thief", "honest"]);
+  w.addresses.set("thief", "bafyhonest");
+  w.instead.answer = (name, path) =>
+    name === "thief" && path === "/sponsor/store"
+      ? json({ error: { message: "overBudget" } }, 409)
+      : undefined;
+  const chain = await connect({ ...options(w.fetch, []), discover: true });
+  await chain.put(new Uint8Array([1]));
+  assert.deepEqual(w.paid(), ["honest"]);
+});
+
+test("a host given is asked before found ones again once it has recovered", async () => {
+  const w = discoveryWorld(["mine", "found"], 1);
+  const both = await connect(options(w.fetch, w.urls));
+  const root = await both.put(new Uint8Array([1]), { copies: 2 });
+  let fails = 1;
+  w.instead.answer = (name, path) =>
+    name === "mine" && path.startsWith("/volumes/") && fails-- > 0 ? json({}, 500) : undefined;
+  const chain = await connect({
+    ...options(w.fetch, []),
+    mirrors: [w.urls[0]!],
+    discover: true,
+  });
+  await chain.getFile(root);
+  w.asked.length = 0;
+  await chain.getFile(root);
+  assert.ok(w.asked.some((request) => request.startsWith("mine/volumes/")));
+  assert.ok(!w.asked.some((request) => request.startsWith("found")));
+});
+
+test("hosts are looked for again after a while", async (t: TestContext) => {
+  const w = discoveryWorld(["old", "new"]);
+  w.announced.splice(0, 2, "https://old.example.org");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const chain = await connect({ ...options(w.fetch, []), discover: true });
+  await chain.put(new Uint8Array([1]));
+  w.down.add("old");
+  w.announced[0] = "https://new.example.org";
+  t.mock.timers.tick(61_000);
+  await chain.put(new Uint8Array([2]));
+  assert.deepEqual(w.paid(), ["old", "new"]);
+});
+
+test("files read at once both wait for the found host that answers, not one that hangs", async () => {
+  const w = discoveryWorld(["hung", "good"]);
+  const writer = await connect(options(w.fetch, [w.urls[1]!]));
+  const root = await writer.put(new Uint8Array([1]));
+  w.instead.answer = async (name, path) => {
+    if (name === "hung" && /health|volumes/.test(path)) return new Promise(() => {});
+    if (path === "/health") await new Promise((resolve) => setTimeout(resolve, 50));
+    return undefined;
+  };
+  const chain = await connect({ ...options(w.fetch, []), discover: true });
+  await Promise.all([
+    chain.getFile(root),
+    new Promise((resolve) => setTimeout(resolve, 20)).then(() => chain.getFile(root)),
+  ]);
+  assert.ok(!w.asked.some((request) => request.startsWith("hung/volumes")));
+});
+
+test("a write is never paid by a found sponsor when those given fail", async () => {
+  const w = discoveryWorld(["given", "found"], 1);
+  const chain = await connect({ ...options(w.fetch, [w.urls[0]!]), discover: true });
+  await chain.put(new Uint8Array([1]), { copies: 2 });
+  assert.deepEqual(w.paid(), ["given", "found"]);
+  w.asked.length = 0;
+  w.instead.answer = (name) =>
+    name === "given" ? json({ error: { message: "soldOut" } }, 409) : undefined;
+  await assert.rejects(chain.set("a", "b"), { code: "sponsorUnavailable" });
+  assert.ok(!w.asked.some((request) => request.startsWith("found")));
+});
+
+test("at most 8 hosts are taken, from every node, and only those that sell storage store", async () => {
+  const names = Array.from({ length: 12 }, (_, i) => `h${i}`);
+  const w = discoveryWorld(names);
+  const second = "https://second.example.net";
+  const fetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input));
+    if (url.origin === second && url.pathname === "/api/chain/endpoints") {
+      return json({
+        chainPath: CHAIN,
+        endpoints: ["https://h11.example.org"],
+        submitEndpoints: [],
+      });
+    }
+    return url.origin === second
+      ? w.fetch(url.href.replace(second, NODE), init)
+      : w.fetch(input, init);
+  };
+  w.announced.splice(8);
+  w.instead.answer = (name, path) =>
+    path === "/sponsor/terms" && name !== "h11" ? { address: name, storageRates: {} } : undefined;
+  const chain = await connect({ ...options(fetch, []), node: [NODE, second], discover: true });
+  await chain.put(new Uint8Array([1]));
+  assert.deepEqual(w.paid(), ["h11"]);
+  const sponsors = new Set(w.asked.filter((r) => /^h.*terms/.test(r)));
+  assert.equal(sponsors.size, 8);
+});
+
+test("a read stops at its abort while hosts are looked for, and another read goes on", async () => {
+  const w = discoveryWorld(["one"]);
+  const root = await (await connect(options(w.fetch, w.urls))).put(new Uint8Array([1]));
+  w.instead.answer = async (_, path) => {
+    if (path === "/api/chain/endpoints") await new Promise((resolve) => setTimeout(resolve, 300));
+    return undefined;
+  };
+  const chain = await connect({ ...options(w.fetch, []), discover: true });
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(new Error("stopped")), 50);
+  const started = Date.now();
+  const [stopped] = await Promise.all([
+    assert
+      .rejects(chain.getFile(root, { signal: stop.signal }), /stopped/)
+      .then(() => Date.now() - started),
+    chain.getFile(root),
+  ]);
+  assert.ok(stopped < 250);
+});
+
+test("a sponsor at /sponsor of a host given is found though nobody announces it", async () => {
+  const w = discoveryWorld(["mine"], 1);
+  const chain = await connect({ ...options(w.fetch, []), mirrors: w.urls, discover: true });
+  await chain.put(new Uint8Array([1]));
+  assert.deepEqual(w.paid(), ["mine"]);
+});

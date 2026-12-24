@@ -116,13 +116,13 @@ async function readFile(
 }
 
 /** `wait`, or `signal`'s reason as soon as it aborts. */
-async function unlessAborted(wait: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+export async function unlessAborted<T>(wait: Promise<T>, signal?: AbortSignal): Promise<T> {
   signal?.throwIfAborted();
   let abort = () => {};
   try {
-    await Promise.race([
+    return await Promise.race([
       wait,
-      new Promise((_, reject) => {
+      new Promise<never>((_, reject) => {
         abort = () => reject(signal!.reason);
         signal?.addEventListener("abort", abort, { once: true });
       }),
@@ -142,34 +142,64 @@ const PROBE_MILLISECONDS = 5_000;
  * they answer. A Volume one host does not serve is read from the next, and
  * that host is asked last for the rest of the file; one that failed other
  * than by not having it, or being busy, is asked last from then on.
+ *
+ * `findMore` names more hosts. It is asked only when none of `urls` serves a
+ * Volume, and those it names come after them.
  */
 export function fileReader(
   urls: readonly string[],
   fetch: NonNullable<HTTPVolumeTransportOptions["fetch"]>,
+  findMore: (signal?: AbortSignal) => Promise<readonly string[]> = async () => [],
 ) {
-  const hosts = urls.map((url) => ({
+  const host = (url: string, found: boolean) => ({
     url,
     volumes: new VolumeClient(
       new HTTPVolumeTransport(`${url}/volumes`, { fetch, limits: FILE_VOLUME_LIMITS }),
       FILE_VOLUME_LIMITS,
     ),
+    /** Named by `findMore`, not the caller. */
+    found,
     /** Its place among the hosts that answered the probe. */
     answered: Infinity,
     /** Its place among the hosts that failed, the last to fail being last; 0 for none. */
     failed: 0,
-  }));
+  });
+  type Host = ReturnType<typeof host>;
+  const hosts = urls.map((url) => host(url, false));
   let answers = 0;
   let failures = 0;
-  const probe = async (host: (typeof hosts)[number]) => {
+  const probe = async (host: Host) => {
     const response = await fetch(`${host.url}/health`, {
       cache: "no-store",
+      // A found host must not send this somewhere of its choosing.
+      redirect: "error",
       signal: AbortSignal.timeout(PROBE_MILLISECONDS),
     });
     void response.body?.cancel().catch(() => {});
     if (!response.ok) throw new Error(`${host.url} is not healthy`);
     host.answered = ++answers;
   };
+  /** Resolves at the first answer, which is enough to start; with none, the order given stands. */
+  const firstAnswer = (some: readonly Host[]) => Promise.any(some.map(probe)).catch(() => {});
   let probed: Promise<unknown> | undefined;
+  const inOrder = (some: readonly Host[]) =>
+    [...some].sort(
+      (a, b) =>
+        Number(a.found) - Number(b.found) || a.failed - b.failed || a.answered - b.answered || 0,
+    );
+  const known = new Set(urls);
+  let foundProbed: Promise<unknown> = Promise.resolve();
+  /** Takes in the hosts `findMore` names that are new here, once one of them answers. */
+  const more = async (signal?: AbortSignal) => {
+    const fresh = (await findMore(signal)).filter((url) => !known.has(url));
+    if (fresh.length > 0) {
+      for (const url of fresh) known.add(url);
+      const added = fresh.map((url) => host(url, true));
+      foundProbed = Promise.all([foundProbed, firstAnswer(added).then(() => hosts.push(...added))]);
+    }
+    // Those another read is still taking in are waited for too.
+    await unlessAborted(foundProbed, signal);
+  };
 
   return async (
     root: string,
@@ -177,14 +207,21 @@ export function fileReader(
     signal?: AbortSignal,
     onVolume?: (cid: string, block: Uint8Array) => void,
   ): Promise<Blob> => {
-    // The first answer is enough to start; with none, the order given stands.
-    if (hosts.length > 1) {
-      await unlessAborted((probed ??= Promise.any(hosts.map(probe)).catch(() => {})), signal);
-    }
-    const mine = [...hosts].sort((a, b) => a.failed - b.failed || a.answered - b.answered || 0);
+    if (urls.length > 1) await unlessAborted((probed ??= firstAnswer([...hosts])), signal);
+    const mine = inOrder(hosts);
     const get = async (cid: string, chunkSignal?: AbortSignal) => {
       let failure: unknown;
-      for (const host of [...mine]) {
+      const tried = new Set<Host>();
+      const next = async () => {
+        const untried = () => mine.find((host) => !tried.has(host));
+        const known = untried();
+        if (known !== undefined) return known;
+        await more(chunkSignal);
+        mine.push(...inOrder(hosts.filter((host) => !mine.includes(host))));
+        return untried();
+      };
+      for (let host = await next(); host !== undefined; host = await next()) {
+        tried.add(host);
         try {
           return await host.volumes.get(cid, chunkSignal);
         } catch (error) {
