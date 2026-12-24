@@ -171,6 +171,8 @@ export function fileReader(
   const probe = async (host: Host) => {
     const response = await fetch(`${host.url}/health`, {
       cache: "no-store",
+      // A found host must not send this somewhere of its choosing.
+      redirect: "error",
       signal: AbortSignal.timeout(PROBE_MILLISECONDS),
     });
     void response.body?.cancel().catch(() => {});
@@ -183,15 +185,20 @@ export function fileReader(
   const inOrder = (some: readonly Host[]) =>
     [...some].sort(
       (a, b) =>
-        a.failed - b.failed || Number(a.found) - Number(b.found) || a.answered - b.answered || 0,
+        Number(a.found) - Number(b.found) || a.failed - b.failed || a.answered - b.answered || 0,
     );
-  /** The hosts `findMore` names that are new here, once one of them answers. */
+  const known = new Set(urls);
+  let foundProbed: Promise<unknown> = Promise.resolve();
+  /** Takes in the hosts `findMore` names that are new here, once one of them answers. */
   const more = async (signal?: AbortSignal) => {
-    const fresh = (await findMore(signal))
-      .filter((url) => !hosts.some((known) => known.url === url))
-      .map((url) => host(url, true));
-    hosts.push(...fresh);
-    await unlessAborted(firstAnswer(fresh), signal);
+    const fresh = (await findMore(signal)).filter((url) => !known.has(url));
+    if (fresh.length > 0) {
+      for (const url of fresh) known.add(url);
+      const added = fresh.map((url) => host(url, true));
+      foundProbed = Promise.all([foundProbed, firstAnswer(added).then(() => hosts.push(...added))]);
+    }
+    // Those another read is still taking in are waited for too.
+    await unlessAborted(foundProbed, signal);
   };
 
   return async (

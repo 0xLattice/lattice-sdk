@@ -308,19 +308,28 @@ at most 8 hosts that serve the chain on the same network, and looks for a
 sponsor that sells storage at `<host>/sponsor`, on the hosts given too.
 
 - It looks only when it has to: when no host given serves a file, or when the
-  sponsors given are too few for `copies` or none are given. Hosts given
-  always come first.
+  sponsors given cannot make up `copies` or none are given. Hosts given always
+  come first. Hosts found are kept for a minute, then looked for again.
 - Found hosts are strangers, named by whoever answered. They serve and store
   files, which are checked by CID, and are never used to read the chain, to
   count toward `minAgree`, or to pay for a write.
-- A found host sees the visitor's address and which files are asked for, and
-  a found sponsor may take work and store nothing. That is why `discover` is
-  off by default.
+- A found sponsor's word counts for nothing: it is a copy once its host has
+  served the whole file back. That shows the host can serve the file now, not
+  that it will keep it, or that it is not passing on a copy from its peers.
+- A found sponsor may take work and store nothing. It is given up on after a
+  minute without credit, ten minutes in all, or when it charges for more bytes
+  than the file has.
+- A found host sees the visitor's address and which files are asked for. For
+  this and the wasted work, `discover` is off by default.
 - Give several `node`s, so that no one of them decides which hosts are found.
-- Two sponsors found may still be one operator's, and copies with one operator
-  can be lost together.
-- Only hosts whose operator declared a public URL (`publicReadURL`) are found.
-  Hosts of `Nexus` itself are not announced.
+- A sponsor that does not tell its address in `GET /terms` can count twice,
+  given at one URL and found at another. Two sponsors may also be one
+  operator's, and copies with one operator can be lost together.
+- Only hosts whose operator declared a public `https` URL (`publicReadURL`)
+  are found. Hosts of `Nexus` itself are not announced.
+- Outside a browser, a found host's name may resolve to a private address:
+  run `connect` with `discover` where that is harmless, or pass a `fetch` that
+  refuses such addresses.
 
 ### Upgrading from 0.2.0
 
