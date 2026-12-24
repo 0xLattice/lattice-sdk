@@ -1,5 +1,12 @@
 import { decodeDagCbor, isStandardCID, type DagCborValue } from "@adalin/lattice-core";
-import type { VolumeClient, VolumeLimits } from "@adalin/lattice-volumes";
+import {
+  HTTPVolumeTransport,
+  VolumeClient,
+  VolumeError,
+  VolumeTransportError,
+  type HTTPVolumeTransportOptions,
+  type VolumeLimits,
+} from "@adalin/lattice-volumes";
 
 /** A file's chunk size in lattice-storage's layout. */
 export const CHUNK_BYTES = 1 << 20;
@@ -12,7 +19,7 @@ const CHUNKS_IN_FLIGHT = 4;
  * most 1 MiB and its encoding. A client reading files holds its transport
  * to this, so no Volume is buffered past it.
  */
-export const FILE_VOLUME_LIMITS: VolumeLimits = {
+const FILE_VOLUME_LIMITS: VolumeLimits = {
   maximumEntries: 1,
   maximumBytes: CHUNK_BYTES + 4096,
 };
@@ -36,17 +43,20 @@ function exactly(value: DagCborValue, keys: readonly string[]): Fields | undefin
  * `FILE_VOLUME_LIMITS`. The root is checked, and its size held to
  * `maxBytes`, before any chunk is fetched; every chunk is checked against
  * its CID, its place and its length. A chunk that fails stops the others.
+ * `onVolume` is given each checked Volume's block, as it is stored.
  */
-export async function readFile(
-  volumes: VolumeClient,
+async function readFile(
+  volumes: Pick<VolumeClient, "get">,
   root: string,
   maxBytes: number,
   signal?: AbortSignal,
+  onVolume: (cid: string, block: Uint8Array) => void = () => {},
 ): Promise<Blob> {
   const fail = (why: string): never => {
     throw new Error(`${root} is not a file: ${why}`);
   };
-  const value = decodeDagCbor((await volumes.get(root, signal)).rootBytes());
+  const block = (await volumes.get(root, signal)).rootBytes();
+  const value = decodeDagCbor(block);
   const fields =
     exactly(value, ["type", "size", "bytes"]) ?? exactly(value, ["type", "size", "chunks"]);
   if (fields === undefined) return fail("its root is not { type, size, bytes | chunks }");
@@ -63,6 +73,7 @@ export async function readFile(
     if (!(bytes instanceof Uint8Array) || bytes.length !== length || length > CHUNK_BYTES) {
       return fail("a one-block file is its size, at most 1 MiB");
     }
+    onVolume(root, block);
     return new Blob([new Uint8Array(bytes)], { type });
   }
 
@@ -74,6 +85,7 @@ export async function readFile(
   ) {
     return fail("its chunks do not cover its size");
   }
+  onVolume(root, block);
   const bytes = new Uint8Array(length);
   const stop = new AbortController();
   const chunkSignal = signal === undefined ? stop.signal : AbortSignal.any([signal, stop.signal]);
@@ -86,6 +98,7 @@ export async function readFile(
       return fail(`chunk ${index} (${cid}) is not ${expected} bytes`);
     }
     bytes.set(chunk.bytes, index * CHUNK_BYTES);
+    onVolume(cid, volume.rootBytes());
   };
   for (let at = 0; at < chunks.length; at += CHUNKS_IN_FLIGHT) {
     const batch: Promise<void>[] = [];
@@ -100,4 +113,94 @@ export async function readFile(
     await Promise.all(batch);
   }
   return new Blob([bytes], { type });
+}
+
+/** `wait`, or `signal`'s reason as soon as it aborts. */
+async function unlessAborted(wait: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  let abort = () => {};
+  try {
+    await Promise.race([
+      wait,
+      new Promise((_, reject) => {
+        abort = () => reject(signal!.reason);
+        signal?.addEventListener("abort", abort, { once: true });
+      }),
+    ]);
+  } finally {
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+/** How long a host may take to say it is up before the others go first. */
+const PROBE_MILLISECONDS = 5_000;
+
+/**
+ * `readFile` from any of the hosts at `urls`, public read URLs: a CID proves
+ * the bytes, so which host serves them matters only for speed. The hosts are
+ * asked for their health once, at the first read, and tried in the order
+ * they answer. A Volume one host does not serve is read from the next, and
+ * that host is asked last for the rest of the file; one that failed other
+ * than by not having it, or being busy, is asked last from then on.
+ */
+export function fileReader(
+  urls: readonly string[],
+  fetch: NonNullable<HTTPVolumeTransportOptions["fetch"]>,
+) {
+  const hosts = urls.map((url) => ({
+    url,
+    volumes: new VolumeClient(
+      new HTTPVolumeTransport(`${url}/volumes`, { fetch, limits: FILE_VOLUME_LIMITS }),
+      FILE_VOLUME_LIMITS,
+    ),
+    /** Its place among the hosts that answered the probe. */
+    answered: Infinity,
+    /** Its place among the hosts that failed, the last to fail being last; 0 for none. */
+    failed: 0,
+  }));
+  let answers = 0;
+  let failures = 0;
+  const probe = async (host: (typeof hosts)[number]) => {
+    const response = await fetch(`${host.url}/health`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(PROBE_MILLISECONDS),
+    });
+    void response.body?.cancel().catch(() => {});
+    if (!response.ok) throw new Error(`${host.url} is not healthy`);
+    host.answered = ++answers;
+  };
+  let probed: Promise<unknown> | undefined;
+
+  return async (
+    root: string,
+    maxBytes: number,
+    signal?: AbortSignal,
+    onVolume?: (cid: string, block: Uint8Array) => void,
+  ): Promise<Blob> => {
+    // The first answer is enough to start; with none, the order given stands.
+    if (hosts.length > 1) {
+      await unlessAborted((probed ??= Promise.any(hosts.map(probe)).catch(() => {})), signal);
+    }
+    const mine = [...hosts].sort((a, b) => a.failed - b.failed || a.answered - b.answered || 0);
+    const get = async (cid: string, chunkSignal?: AbortSignal) => {
+      let failure: unknown;
+      for (const host of [...mine]) {
+        try {
+          return await host.volumes.get(cid, chunkSignal);
+        } catch (error) {
+          chunkSignal?.throwIfAborted();
+          const absent = error instanceof VolumeError && error.code === "not-found";
+          const busy =
+            error instanceof VolumeTransportError && (error.status === 429 || error.status === 503);
+          mine.splice(mine.indexOf(host), 1);
+          mine.push(host);
+          if (!absent && !busy) host.failed = ++failures;
+          // A host that broke says more than one that has no copy.
+          if (failure === undefined || !absent) failure = error;
+        }
+      }
+      throw failure;
+    };
+    return readFile({ get }, root, maxBytes, signal, onVolume);
+  };
 }
