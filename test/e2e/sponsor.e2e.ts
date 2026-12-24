@@ -434,6 +434,8 @@ test("connect: a file is read through a node that does not store it, and outlive
       async () => (await fetch(`${secondURL}/terms`)).ok || undefined,
       "a second sponsor",
     );
+    // What discovery asks of a host's sponsor.
+    assert.equal((await new SponsorClient(secondURL).terms()).storesFiles, true);
     assert.deepEqual(await far.keep(root), [sponsorURL]);
     assert.deepEqual(await far.keep(root, { copies: 2 }), [sponsorURL, secondURL]);
   } finally {

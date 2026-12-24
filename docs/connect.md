@@ -20,6 +20,7 @@ rejects when that node does not host the chain.
 | `chain`                      | required                         | The chain's path, as `Nexus/testnet`.                                                                                                        |
 | `node`                       | required                         | One node's public read URL, or several. All are read from; the first takes writes ([What the nodes must offer](#what-the-nodes-must-offer)). |
 | `mirrors`                    | none                             | More public read URLs to read files from ([Reading from the nearest host](#reading-from-the-nearest-host)).                                  |
+| `discover`                   | `false`                          | Look for more hosts to read and store files when those given are not enough ([Finding hosts](#finding-hosts)).                               |
 | `genesis`                    | none                             | The CID of the chain's first block. Every tip read must link back to it. Give this or `checkpoint`, not both.                                |
 | `checkpoint`                 | none                             | The CID of a later block to link back to instead ([Keeping a checkpoint fresh](#keeping-a-checkpoint-fresh)).                                |
 | `maxHeaders`                 | 2,000                            | The most blocks one read walks back, with a byte budget of 4 KiB for each (8 MiB).                                                           |
@@ -278,7 +279,8 @@ const holders = await chain.keep(root, { copies: 2 });
   to pay only for the missing ones.
 - A sponsor out of reach counts as a missing copy. If it comes back, there is
   one copy more than you asked for.
-- `copies` above the number of `sponsors` rejects with `RangeError`.
+- `copies` above the number of `sponsors` rejects with `RangeError`, unless
+  `discover` may find more.
 
 `keep` runs when you call it: nothing watches a file in between. It also
 needs one copy that a `node` or mirror can still serve. When every copy is gone, only
@@ -291,6 +293,34 @@ can be read, read it with `getFile`.
 
 A sponsor takes at most 64 MiB in one upload, encoded, which is a file of
 about 47 MiB. Split a larger one yourself.
+
+### Finding hosts
+
+With `discover: true`, one node is enough to start from:
+
+```ts
+const chain = await connect({ chain: "Nexus/app", node: "https://a.example", discover: true });
+```
+
+Hosts of a chain announce themselves on the network's DHT, and a node answers
+who they are (`GET /api/chain/endpoints`). `connect` asks every `node`, takes
+at most 8 hosts that serve the chain on the same network, and looks for a
+sponsor that sells storage at `<host>/sponsor`, on the hosts given too.
+
+- It looks only when it has to: when no host given serves a file, or when the
+  sponsors given are too few for `copies` or none are given. Hosts given
+  always come first.
+- Found hosts are strangers, named by whoever answered. They serve and store
+  files, which are checked by CID, and are never used to read the chain, to
+  count toward `minAgree`, or to pay for a write.
+- A found host sees the visitor's address and which files are asked for, and
+  a found sponsor may take work and store nothing. That is why `discover` is
+  off by default.
+- Give several `node`s, so that no one of them decides which hosts are found.
+- Two sponsors found may still be one operator's, and copies with one operator
+  can be lost together.
+- Only hosts whose operator declared a public URL (`publicReadURL`) are found.
+  Hosts of `Nexus` itself are not announced.
 
 ### Upgrading from 0.2.0
 

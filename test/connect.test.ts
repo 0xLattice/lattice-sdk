@@ -1238,3 +1238,95 @@ test("a host without the file is passed over for the rest of it; a broken one fr
     assert.equal(near(), broken ? 1 : 2);
   }
 });
+
+/**
+ * `storageWorld` whose names after the first `given` are found, not given:
+ * the node names them as hosts of the chain, each with a sponsor of its own
+ * address at `/sponsor`.
+ */
+function discoveryWorld(names: string[], given = 0) {
+  const w = storageWorld(names);
+  const asked: string[] = [];
+  const announced = names.slice(given).map((name) => `https://${name}.example.org`);
+  const addresses = new Map<string, string>();
+  const fetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input));
+    const name = url.host.split(".")[0]!;
+    asked.push(`${name}${url.pathname}`);
+    if (w.down.has(name)) return json({ error: "down" }, 502);
+    if (url.pathname === "/api/chain/endpoints") {
+      return json({ chainPath: CHAIN, endpoints: announced, submitEndpoints: [] });
+    }
+    if (url.pathname === "/api/chain/genesis") return json({ genesisHash: "bafynexus" });
+    if (url.pathname === "/api/chain/info") {
+      return json({ chain: CHAIN, height: "7", genesisHash: "bafynexus", minRelayFee: "1" });
+    }
+    if (url.pathname.endsWith("/terms")) {
+      if (url.origin === NODE) return json({ error: "no route" }, 404);
+      return json({ address: addresses.get(name) ?? `bafy${name}`, storage: {} });
+    }
+    return w.fetch(
+      url.pathname.startsWith("/sponsor/") ? url.href.replace("/sponsor/", "/") : url,
+      init,
+    );
+  };
+  return { ...w, fetch, asked, addresses };
+}
+
+test("with one node and discover, a file is stored, kept and read with hosts it finds", async () => {
+  const w = discoveryWorld(["one", "two", "three"]);
+  const chain = await connect({ ...options(w.fetch, []), discover: true });
+  const data = new Uint8Array((1 << 20) + 5).fill(7);
+  const root = await chain.put(data, { copies: 2 });
+  assert.deepEqual(w.paid(), ["one", "two"]);
+  assert.deepEqual(new Uint8Array(await (await chain.getFile(root)).arrayBuffer()), data);
+  w.lose("one");
+  w.down.add("one");
+  // Another visitor, who knows only the root.
+  const other = await connect({ ...options(w.fetch, []), discover: true });
+  assert.deepEqual(await other.keep(root, { copies: 2 }), [
+    "https://two.example.org/sponsor",
+    "https://three.example.org/sponsor",
+  ]);
+  assert.deepEqual(w.paid(), ["one", "two", "three"]);
+});
+
+test("hosts are not looked for while those given are enough, nor ever without discover", async () => {
+  const w = discoveryWorld(["one", "two"], 1);
+  const given = { ...options(w.fetch, [w.urls[0]!]), mirrors: [w.urls[0]!] };
+  const chain = await connect({ ...given, discover: true });
+  const root = await chain.put(new Uint8Array([1]));
+  await chain.getFile(root);
+  await chain.keep(root);
+  const looked = () => w.asked.some((request) => /endpoints|^two/.test(request));
+  assert.equal(looked(), false);
+  w.lose("one");
+  const closed = await connect(given);
+  await assert.rejects(closed.getFile(root));
+  await assert.rejects(closed.keep(root));
+  assert.equal(looked(), false);
+  await assert.rejects(chain.getFile(root));
+  assert.equal(looked(), true);
+});
+
+test("a found sponsor that is one already known, by its address, is not a second copy", async () => {
+  const w = discoveryWorld(["one", "two", "three"], 1);
+  w.addresses.set("two", "bafyone");
+  const chain = await connect({ ...options(w.fetch, [w.urls[0]!]), discover: true });
+  await chain.put(new Uint8Array([1]), { copies: 2 });
+  assert.deepEqual(w.paid(), ["one", "three"]);
+  await assert.rejects(chain.put(new Uint8Array([2]), { copies: 3 }), /2 of 3 copies/);
+});
+
+test("found hosts are never asked for the chain's state or to pay for a write", async () => {
+  const w = discoveryWorld(["one"]);
+  const chain = await connect({ ...options(w.fetch, []), discover: true });
+  await chain.put(new Uint8Array([1]));
+  w.asked.length = 0;
+  await chain.get("hello");
+  await assert.rejects(chain.set("a", "b"), { code: "insufficientBalance" });
+  assert.deepEqual(
+    w.asked.filter((request) => request.startsWith("one")),
+    [],
+  );
+});

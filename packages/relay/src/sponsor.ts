@@ -42,6 +42,14 @@ export interface StoreStatus {
   readonly stored: boolean;
 }
 
+/** What a sponsor says of itself (`GET /terms`), as far as storing files goes. */
+export interface SponsorTerms {
+  /** Its key's address, the same whatever URL it is reached at. Older sponsors omit it. */
+  readonly address?: string;
+  /** Whether it sells storage. */
+  readonly storesFiles: boolean;
+}
+
 /** A Volume of an upload, as the node's `POST /pins` takes it: CID to base64 bytes. */
 export interface StoreVolume {
   readonly cid: string;
@@ -285,6 +293,14 @@ export class SponsorClient {
       throw new SponsorError(200, "not the sponsor's signature");
     }
     return { body, signatures: { [key]: value }, fee, pay };
+  }
+
+  async terms(signal?: AbortSignal): Promise<SponsorTerms> {
+    const { address, storage } = await this.#call("terms", undefined, signal);
+    return {
+      ...(typeof address === "string" ? { address } : {}),
+      storesFiles: storage !== null && typeof storage === "object",
+    };
   }
 
   /** Hold an upload of `volumes` (root included) under `root`, to be paid for in work. */

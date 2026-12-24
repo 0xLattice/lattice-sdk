@@ -1,4 +1,4 @@
-import { NodeClient, NodeError, normalizeNodeURL } from "@adalin/lattice-client";
+import { EndpointResolver, NodeClient, NodeError, normalizeNodeURL } from "@adalin/lattice-client";
 import {
   accountFromPrivateKey,
   bytesToHex,
@@ -29,7 +29,7 @@ import {
   VolumeClient,
   type VerifiedVolume,
 } from "@adalin/lattice-volumes";
-import { fileReader } from "./file.js";
+import { fileReader, unlessAborted } from "./file.js";
 import { findShares } from "./share-search.js";
 import { HEADER_VOLUME_BYTES, tipChooser, type Source } from "./tip.js";
 
@@ -99,6 +99,14 @@ export interface ConnectOptions {
    * count as two, so give one each.
    */
   readonly sponsors?: readonly string[];
+  /**
+   * Look for more hosts of this chain when those given cannot serve a file
+   * or store as many copies as asked. The nodes find hosts by their public
+   * announcements; each may store files too, at `<its URL>/sponsor`. Hosts
+   * found are strangers, used for files only: never to read or write the
+   * chain. Default: false.
+   */
+  readonly discover?: boolean;
   /**
    * The writer's Ed25519 private key (32 bytes or 64 hex digits). Default: a
    * key made on first use and kept in `localStorage` under `storageKey`.
@@ -232,6 +240,9 @@ const POLL_MILLISECONDS = 2_000;
 const LONGEST_WAIT = 30_000;
 /** How long a sponsor may take to say whether it stores a file. */
 const SURVEY_MILLISECONDS = 5_000;
+/** How long looking for hosts may take, and how many it takes. */
+const DISCOVER_MILLISECONDS = 15_000;
+const MOST_FOUND = 8;
 
 function storedKey(name: string): Uint8Array {
   try {
@@ -518,10 +529,45 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
     };
   });
   const { node } = sources[0]!;
-  const readFileFrom = fileReader(
-    [...new Set([...urls, ...(options.mirrors ?? []).map(normalizeNodeURL)])],
-    fetch,
-  );
+  const fileHosts = [...new Set([...urls, ...(options.mirrors ?? []).map(normalizeNodeURL)])];
+  const discover = options.discover ?? false;
+
+  /** Hosts of this chain the nodes know of, beyond those given; kept once there are any. */
+  let finding: Promise<string[]> | undefined;
+  function findHosts(signal?: AbortSignal): Promise<string[]> {
+    // Every host of a chain is announced under its name; Nexus, which every node hosts, is not.
+    if (!discover || chainPath.length < 2) return Promise.resolve([]);
+    finding ??= (async () => {
+      const timeout = AbortSignal.timeout(DISCOVER_MILLISECONDS);
+      const bounded =
+        options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
+      const lists = await Promise.all(
+        urls.map(async (url) => {
+          const root = new NodeClient(url, chainPath.slice(0, 1), { fetch: fresh });
+          try {
+            const resolver = new EndpointResolver(root, { fetch: fresh });
+            return (await resolver.resolve(chainPath, bounded)).map((found) => found.url);
+          } catch {
+            return [];
+          }
+        }),
+      );
+      // One from each node in turn, so that no node's answer crowds out another's.
+      const found = new Set<string>();
+      for (let at = 0; at < Math.max(...lists.map((list) => list.length)); at++) {
+        for (const list of lists) {
+          const url = list[at];
+          if (url !== undefined && !fileHosts.includes(url) && found.size < MOST_FOUND) {
+            found.add(url);
+          }
+        }
+      }
+      if (found.size === 0) finding = undefined;
+      return [...found];
+    })();
+    return unlessAborted(finding, signal);
+  }
+  const readFileFrom = fileReader(fileHosts, fetch, findHosts);
   const maxHeaders = options.maxHeaders ?? 2_000;
   if (!Number.isSafeInteger(maxHeaders) || maxHeaders < 1) {
     throw new RangeError("maxHeaders must be a positive integer");
@@ -895,18 +941,36 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
     throw new WriteError("sponsorUnavailable", "paid, but the sponsor did not pin it");
   }
 
-  /** What each sponsor says of `root`, asked once: its bytes there when stored, or no answer. */
-  async function survey(root: string, signal?: AbortSignal) {
+  /** `signal`, or `SURVEY_MILLISECONDS` from now. */
+  const soon = (signal?: AbortSignal) => {
+    const timeout = AbortSignal.timeout(SURVEY_MILLISECONDS);
+    return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+  };
+
+  interface Survey {
+    readonly asked: readonly SponsorClient[];
+    /** The bytes each that stores the file has of it. */
+    readonly stored: ReadonlyMap<SponsorClient, bigint>;
+    /** Those that did not answer. */
+    readonly silent: ReadonlySet<SponsorClient>;
+  }
+
+  /** The sponsors to ask first: with none known, those found. */
+  const knownStorers = async (signal?: AbortSignal) =>
+    storers.length > 0 ? [...storers] : await findSponsors(signal);
+
+  /** What each of `asked` says of `root`, asked once. */
+  async function survey(
+    root: string,
+    asked: readonly SponsorClient[],
+    signal?: AbortSignal,
+  ): Promise<Survey> {
     const stored = new Map<SponsorClient, bigint>();
     const silent = new Set<SponsorClient>();
     await Promise.all(
-      sponsors.map(async (sponsor) => {
-        const timeout = AbortSignal.timeout(SURVEY_MILLISECONDS);
+      asked.map(async (sponsor) => {
         try {
-          const status = await sponsor.storeStatus(
-            root,
-            signal === undefined ? timeout : AbortSignal.any([signal, timeout]),
-          );
+          const status = await sponsor.storeStatus(root, soon(signal));
           if (status.stored) stored.set(sponsor, status.bytes);
         } catch (error) {
           // A 404 is an answer: it does not store it.
@@ -915,47 +979,83 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
       }),
     );
     signal?.throwIfAborted();
-    return { stored, silent };
+    return { asked, stored, silent };
+  }
+
+  /** The sponsors files are stored with: those given, then those found so far. */
+  const storers = [...sponsors];
+
+  /**
+   * Sponsors not known yet that sell storage, at `/sponsor` of the hosts
+   * given and found; known from here on. One sponsor at two URLs is one,
+   * where it tells its address.
+   */
+  async function findSponsors(signal?: AbortSignal): Promise<SponsorClient[]> {
+    if (!discover) return [];
+    const hosts = [...fileHosts, ...(await findHosts(signal))];
+    const candidates = hosts
+      .map((url) => new SponsorClient(`${url}/sponsor`, { fetch }))
+      .filter(({ endpoint }) => !storers.some((known) => known.endpoint === endpoint));
+    const terms = (sponsor: SponsorClient) => sponsor.terms(soon(signal)).catch(() => undefined);
+    const [known, theirs] = await Promise.all([
+      Promise.all(storers.map(terms)),
+      Promise.all(candidates.map(terms)),
+    ]);
+    signal?.throwIfAborted();
+    const addresses = new Set(known.map((answer) => answer?.address));
+    addresses.delete(undefined);
+    const found = candidates.filter((_, index) => {
+      const answer = theirs[index];
+      if (!answer?.storesFiles || addresses.has(answer.address)) return false;
+      if (answer.address !== undefined) addresses.add(answer.address);
+      return true;
+    });
+    storers.push(...found);
+    return found;
   }
 
   /**
    * Stores a file with sponsors, in order but those that did not answer the
-   * survey last, until `copies` hold it: all that do.
+   * survey last, until `copies` hold it: all that do. Sponsors are looked
+   * for when those surveyed are too few.
    */
   async function storeCopies(
     root: string,
     volumes: readonly StoreVolume[],
     copies: number,
-    { stored, silent }: Awaited<ReturnType<typeof survey>>,
+    surveyed: Survey,
     signal?: AbortSignal,
   ): Promise<SponsorClient[]> {
     const size = volumeBytes(volumes);
-    const holding = sponsors.filter((sponsor) => (stored.get(sponsor) ?? -1n) >= size);
-    const others = sponsors.filter((sponsor) => !holding.includes(sponsor));
+    const holding: SponsorClient[] = [];
     let last: unknown;
-    for (const sponsor of [
-      ...others.filter((sponsor) => !silent.has(sponsor)),
-      ...others.filter((sponsor) => silent.has(sponsor)),
-    ]) {
-      if (holding.length >= copies) break;
-      try {
-        await storeAt(sponsor, root, volumes, size, signal);
-        holding.push(sponsor);
-      } catch (error) {
-        signal?.throwIfAborted();
-        if (!unavailable(error)) throw error;
-        last = error;
+    for (let { asked, stored, silent } = surveyed; asked.length > 0;) {
+      const holds = (sponsor: SponsorClient) => (stored.get(sponsor) ?? -1n) >= size;
+      holding.push(...asked.filter(holds));
+      const others = asked.filter((sponsor) => !holds(sponsor));
+      for (const sponsor of [
+        ...others.filter((sponsor) => !silent.has(sponsor)),
+        ...others.filter((sponsor) => silent.has(sponsor)),
+      ]) {
+        if (holding.length >= copies) break;
+        try {
+          await storeAt(sponsor, root, volumes, size, signal);
+          holding.push(sponsor);
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (!unavailable(error)) throw error;
+          last = error;
+        }
       }
+      if (holding.length >= copies) return holding;
+      ({ asked, stored, silent } = await survey(root, await findSponsors(signal), signal));
     }
-    if (holding.length < copies) {
-      const why = last instanceof Error ? last.message : "no sponsor given";
-      throw new WriteError(
-        "sponsorUnavailable",
-        `${holding.length} of ${copies} copies of ${root} stored: ${why}`,
-        last,
-      );
-    }
-    return holding;
+    const none = discover ? "no sponsor found" : "no sponsor given";
+    throw new WriteError(
+      "sponsorUnavailable",
+      `${holding.length} of ${copies} copies of ${root} stored: ${last instanceof Error ? last.message : none}`,
+      last,
+    );
   }
 
   async function put(
@@ -970,12 +1070,27 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
       bytes,
     );
     const root = volumes[0]!.cid;
-    await storeCopies(root, volumes, copies, await survey(root, signal), signal);
+    await storeCopies(
+      root,
+      volumes,
+      copies,
+      await survey(root, await knownStorers(signal), signal),
+      signal,
+    );
     return root;
   }
 
   async function keep(root: string, copies: number, maxBytes: number, signal?: AbortSignal) {
-    const found = await survey(root, signal);
+    let found = await survey(root, await knownStorers(signal), signal);
+    if (found.stored.size < copies) {
+      // Sponsors not known yet may hold copies: count them before paying for more.
+      const more = await survey(root, await findSponsors(signal), signal);
+      found = {
+        asked: [...found.asked, ...more.asked],
+        stored: new Map([...found.stored, ...more.stored]),
+        silent: new Set([...found.silent, ...more.silent]),
+      };
+    }
     let holders = [...found.stored.keys()];
     if (holders.length < copies) {
       // The Volumes as they are stored, so the file keeps its root however it was laid out.
@@ -985,7 +1100,7 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
       );
       holders = await storeCopies(root, [...volumes.values()], copies, found, signal);
     }
-    return sponsors.filter((sponsor) => holders.includes(sponsor)).map(({ endpoint }) => endpoint);
+    return storers.filter((sponsor) => holders.includes(sponsor)).map(({ endpoint }) => endpoint);
   }
 
   const checkMaxBytes = (maxBytes: number) => {
@@ -995,7 +1110,8 @@ export async function connect(options: ConnectOptions): Promise<Chain> {
   };
   /** More copies than sponsors is a mistake in the call; no sponsors at all fails as it always has. */
   const checkCopies = (copies: number) => {
-    if (!Number.isSafeInteger(copies) || copies < 1 || copies > Math.max(1, sponsors.length)) {
+    const most = discover ? Infinity : Math.max(1, sponsors.length);
+    if (!Number.isSafeInteger(copies) || copies < 1 || copies > most) {
       throw new RangeError("copies must be from 1 to the number of sponsors");
     }
   };
